@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Probe temperatures</title>
+<style>
+:root { color-scheme: light dark; --bg:#f3f3f0; --card:#fff; --ink:#1c1c1a; --dim:#66665f; --line:#d9d9d2; --hot:#b3320f; --ok:#287a3e; }
+@media (prefers-color-scheme: dark) { :root { --bg:#131312; --card:#20201e; --ink:#f2f2ec; --dim:#a3a39a; --line:#3a3a36; --hot:#ff8a5c; --ok:#6fce87; } }
+* { box-sizing:border-box; }
+[hidden] { display:none !important; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.4 -apple-system, system-ui, sans-serif;
+  padding:max(16px,env(safe-area-inset-top)) 16px max(24px,env(safe-area-inset-bottom)); }
+main { max-width:900px; margin:auto; }
+header { display:flex; gap:8px; align-items:center; margin-bottom:12px; }
+h1 { font-size:20px; margin:0 auto 0 0; }
+button { font:inherit; font-weight:600; color:var(--ink); background:var(--card); border:1px solid var(--line); border-radius:10px; min-height:44px; padding:0 14px; }
+#add { background:var(--ink); color:var(--bg); }
+#msg { color:var(--hot); margin:0 0 12px; }
+#probes { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr)); }
+.card { background:var(--card); border:2px solid var(--line); border-radius:14px; padding:14px; }
+.card.done { border-color:var(--hot); }
+.row { display:flex; justify-content:space-between; align-items:center; gap:10px; }
+.name { font:inherit; font-weight:600; color:inherit; background:none; border:0; border-bottom:1px dashed var(--line); padding:6px 0; min-width:0; flex:1; border-radius:0; }
+.status { font-size:14px; color:var(--dim); }
+.status.live { color:var(--ok); }
+.tip { font-size:64px; line-height:1.15; font-weight:700; font-variant-numeric:tabular-nums; }
+.old .tip, .old .amb { opacity:.4; }
+.info { color:var(--dim); margin-bottom:10px; }
+.target { width:84px; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:10px; min-height:44px; padding:0 10px; }
+.silence { width:100%; margin-top:10px; background:var(--hot); color:var(--bg); }
+#help { color:var(--dim); }
+#all { margin-top:16px; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Probes</h1><button id="unit"></button><button id="add">Add probe</button></header>
+  <p id="msg" role="alert" hidden></p>
+  <div id="probes"></div>
+  <div id="help">
+    <p>Take a probe out of the Block, tap <b>Add probe</b> and choose it. Repeat for each probe.</p>
+    <p>Turn the Block off and force-quit the MEATER app first, because a probe accepts only one connection. Taking out one probe at a time makes it easy to tell which is which.</p>
+  </div>
+  <button id="all">Probe not listed? Show all devices</button>
+</main>
+<template id="card">
+  <section class="card old">
+    <div class="row"><input class="name" aria-label="Probe name" maxlength="30"><span class="status"></span></div>
+    <div class="tip">--</div>
+    <div class="info"><span class="amb">Ambient --</span> · <span class="bat">Battery --</span></div>
+    <div class="row"><label>Target <input class="target" inputmode="decimal" placeholder="none"></label><button class="remove">Remove</button></div>
+    <button class="silence" hidden>Target reached. Silence</button>
+  </section>
+</template>
+<script>
+'use strict';
+const SERVICES = [
+  'a75cc7fc-c956-488f-ac2a-2dbc08b63a04', // MEATER, MEATER+, Block
+  'c9e2746c-59f1-4e54-a0dd-e1e54555cf8b', // MEATER 2 Plus
+  '49141a23-307f-4e25-ad82-0a3f00d8b90b', // MEATER SE
+];
+const TEMP = '7edda774-045e-4bbf-909b-45d1991a2876';
+const BATTERY = '2adb4877-68d8-4884-bd3c-d83853bf27b8';
+const READ_MS = 3000, BATTERY_MS = 60000, STALE_MS = 15000;
+
+// ---- Decoding (always °C) ----
+function decodeTemps(v) {
+  if (v.byteLength >= 12) // 2 Plus: signed, 1/32 °C; first value is tip, sixth is ambient
+    return { tip: v.getInt16(0, true) / 32, ambient: v.getInt16(10, true) / 32 };
+  if (v.byteLength < 6) throw new Error('Unexpected temperature data');
+  const tip = v.getUint16(0, true), ra = v.getUint16(2, true), oa = v.getUint16(4, true);
+  const amb = tip + Math.max(0, ((ra - Math.min(48, oa)) * 16 * 589) / 1487);
+  return { tip: (tip + 8) / 16, ambient: (amb + 8) / 16 };
+}
+const decodeBattery = v => v.byteLength === 2 ? Math.min(100, v.getUint16(0, true) * 10) : null;
+
+// ---- Helpers ----
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function timeout(promise, ms) {
+  let t;
+  return Promise.race([promise, new Promise((_, no) => { t = setTimeout(() => no(new Error('Timed out')), ms); })])
+    .finally(() => clearTimeout(t));
+}
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+let unit = store.get('unit', 'F');
+const toUnit = c => unit === 'F' ? c * 9 / 5 + 32 : c;
+const fromUnit = x => unit === 'F' ? (x - 32) * 5 / 9 : x;
+const fmt = c => c == null ? '--' : Math.round(toUnit(c)) + '°' + unit;
+function say(text) { $('msg').textContent = text; $('msg').hidden = !text; }
+
+// ---- Probes ----
+const probes = new Map();
+
+function addProbe(device) {
+  if (probes.has(device.id)) return say('That probe is already added.');
+  const el = $('card').content.firstElementChild.cloneNode(true);
+  const saved = store.get('probe:' + device.id, {});
+  const p = { device, el, name: saved.name || 'Probe ' + (probes.size + 1), target: saved.target ?? null,
+    tip: null, ambient: null, battery: null, last: 0, connected: false, removed: false, alarm: false, fired: false };
+  p.q = s => el.querySelector(s);
+  const save = () => store.set('probe:' + device.id, { name: p.name, target: p.target });
+  p.q('.name').value = p.name;
+  p.q('.name').onchange = e => { p.name = e.target.value.trim() || p.name; e.target.value = p.name; save(); };
+  p.q('.target').onchange = e => {
+    const text = e.target.value.trim().replace(',', '.'), n = Number(text);
+    p.target = text && Number.isFinite(n) ? fromUnit(n) : null;
+    p.alarm = p.fired = false;
+    save(); showTarget(p); checkTarget(p); render(p);
+  };
+  p.q('.silence').onclick = () => { p.alarm = false; render(p); };
+  p.q('.remove').onclick = () => {
+    if (!confirm('Remove ' + p.name + '?')) return;
+    p.removed = true; probes.delete(device.id); el.remove();
+    try { device.gatt.disconnect(); } catch {}
+    $('help').hidden = probes.size > 0;
+  };
+  probes.set(device.id, p);
+  $('probes').append(el);
+  $('help').hidden = true;
+  showTarget(p); render(p); run(p); save();
+}
+
+function onTemps(p, view) {
+  if (p.removed) return;
+  Object.assign(p, decodeTemps(view), { last: Date.now() });
+  checkTarget(p); render(p);
+}
+
+function checkTarget(p) {
+  if (p.target != null && p.tip != null && !p.fired && Date.now() - p.last < STALE_MS && p.tip >= p.target) p.fired = p.alarm = true;
+}
+
+// Connect, read until something fails, then reconnect. Runs until the probe is removed.
+async function run(p) {
+  const gatt = p.device.gatt;
+  let wait = 1000;
+  while (!p.removed) {
+    let temp, listener;
+    try {
+      await timeout(gatt.connect(), 20000);
+      const service = await timeout(findService(gatt), 15000);
+      temp = await timeout(service.getCharacteristic(TEMP), 10000);
+      const battery = await timeout(service.getCharacteristic(BATTERY), 10000).catch(() => null);
+      listener = e => { try { onTemps(p, e.target.value); } catch {} };
+      temp.addEventListener('characteristicvaluechanged', listener);
+      await timeout(temp.startNotifications(), 5000).catch(() => {}); // reads below are enough on their own
+      let batteryAt = 0;
+      while (!p.removed) {
+        onTemps(p, await timeout(temp.readValue(), 8000));
+        p.connected = true; wait = 1000;
+        if (battery && Date.now() - batteryAt > BATTERY_MS) {
+          batteryAt = Date.now();
+          try { p.battery = decodeBattery(await timeout(battery.readValue(), 8000)); } catch {}
+        }
+        render(p);
+        await sleep(READ_MS);
+      }
+    } catch (e) { console.warn(p.name, e); }
+    p.connected = false;
+    if (temp && listener) temp.removeEventListener('characteristicvaluechanged', listener);
+    try { gatt.disconnect(); } catch {}
+    if (p.removed) return;
+    render(p);
+    await sleep(wait);
+    wait = Math.min(wait * 2, 15000);
+  }
+}
+
+async function findService(gatt) {
+  let error;
+  for (const id of SERVICES) {
+    try { return await gatt.getPrimaryService(id); } catch (e) { error = e; if (!gatt.connected) break; }
+  }
+  throw error;
+}
+
+// ---- Display ----
+function showTarget(p) { p.q('.target').value = p.target == null ? '' : Math.round(toUnit(p.target) * 10) / 10; }
+function render(p) {
+  const age = Date.now() - p.last, fresh = p.last && age < STALE_MS;
+  p.el.classList.toggle('old', !fresh);
+  p.el.classList.toggle('done', p.alarm);
+  p.q('.tip').textContent = fmt(p.tip);
+  p.q('.amb').textContent = 'Ambient ' + fmt(p.ambient);
+  p.q('.bat').textContent = 'Battery ' + (p.battery == null ? '--' : p.battery + '%');
+  p.q('.silence').hidden = !p.alarm;
+  const s = p.q('.status');
+  s.classList.toggle('live', !!(fresh && p.connected));
+  s.textContent = fresh && p.connected ? 'Live' : !p.last ? 'Connecting…'
+    : 'Reconnecting, ' + (age < 60000 ? Math.round(age / 1000) + ' s old' : Math.round(age / 60000) + ' min old');
+}
+
+$('unit').onclick = () => { unit = unit === 'F' ? 'C' : 'F'; store.set('unit', unit); showUnit(); for (const p of probes.values()) { showTarget(p); render(p); } };
+function showUnit() { $('unit').textContent = '°' + unit; $('unit').setAttribute('aria-label', 'Change units, now °' + unit); }
+
+// ---- Alarm sound and keeping the screen on ----
+let audio, lock;
+function beep() {
+  if (!audio || audio.state !== 'running') return;
+  for (const at of [0, .25, .5]) {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = 880; g.gain.value = .3;
+    o.connect(g).connect(audio.destination);
+    o.start(audio.currentTime + at); o.stop(audio.currentTime + at + .15);
+  }
+}
+async function keepAwake() {
+  if (!probes.size || document.hidden) return;
+  try {
+    if (navigator.wakeLock) { if (!lock || lock.released) lock = await navigator.wakeLock.request('screen'); }
+    else navigator.bluetooth?.setScreenDimEnabled?.(false); // Bluefy only
+  } catch {}
+}
+document.addEventListener('click', () => { // iOS allows sound only after a tap
+  try { audio ||= new (window.AudioContext || window.webkitAudioContext)(); audio.resume().catch(() => {}); } catch {}
+  keepAwake();
+});
+document.addEventListener('visibilitychange', keepAwake);
+setInterval(() => { let alarm = false; for (const p of probes.values()) { render(p); alarm ||= p.alarm; } if (alarm) beep(); }, 2000);
+
+// ---- Choosing probes ----
+async function choose(all) {
+  say('');
+  try {
+    addProbe(await navigator.bluetooth.requestDevice(all
+      ? { acceptAllDevices: true, optionalServices: SERVICES }
+      : { filters: [{ namePrefix: 'MEATER' }, ...SERVICES.map(s => ({ services: [s] }))], optionalServices: SERVICES }));
+    keepAwake();
+  } catch (e) { if (e.name !== 'NotFoundError' && e.name !== 'AbortError') say('Could not add a probe: ' + (e.message || e)); }
+}
+$('add').onclick = () => choose(false);
+$('all').onclick = () => choose(true);
+showUnit();
+if (!navigator.bluetooth) {
+  $('add').disabled = $('all').disabled = true;
+  say(window.isSecureContext ? 'This browser has no Web Bluetooth. On an iPhone, open this page in the Bluefy app.' : 'Bluetooth needs a secure page. Open this over https://.');
+}
+</script>
+</body>
+</html>
