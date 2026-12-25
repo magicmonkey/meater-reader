@@ -41,6 +41,7 @@ button { font:inherit; font-weight:600; color:var(--ink); background:var(--card)
 <main>
   <header><h1>Probes</h1><button id="bt" hidden><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 7l12 10-6 5V2l6 5L6 17"/></svg><span id="count"></span></button><button id="unit"></button><button id="add">Add probe</button></header>
   <p id="msg" role="alert" hidden></p>
+  <p id="sound" hidden>Tap anywhere to turn on the alarm sound.</p>
   <div id="probes"></div>
   <div id="help">
     <p>Take a probe out of the Block, tap <b>Add probe</b> and choose it. Repeat for each probe.</p>
@@ -48,6 +49,13 @@ button { font:inherit; font-weight:600; color:var(--ink); background:var(--card)
   </div>
   <button id="all">Probe not listed? Show all devices</button>
 </main>
+<template id="saved">
+  <section class="card">
+    <div class="row"><b class="label"></b><span class="status">Saved</span></div>
+    <p class="info">Not connected yet. Tap Reconnect and choose this probe.</p>
+    <div class="row"><button class="again">Reconnect</button><button class="forget">Remove</button></div>
+  </section>
+</template>
 <template id="card">
   <section class="card old">
     <div class="row"><input class="name" aria-label="Probe name" maxlength="30"><span class="status"></span></div>
@@ -90,6 +98,7 @@ function timeout(promise, ms) {
 const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  del(k) { try { localStorage.removeItem(k); } catch {} },
 };
 let unit = store.get('unit', 'F');
 const toUnit = c => unit === 'F' ? c * 9 / 5 + 32 : c;
@@ -98,13 +107,61 @@ const fmt = c => c == null ? '--' : Math.round(toUnit(c)) + '°' + unit;
 function say(text) { $('msg').textContent = text; $('msg').hidden = !text; }
 
 // ---- Probes ----
-const probes = new Map();
+const probes = new Map();       // device id -> active probe
+const placeholders = new Map(); // device id -> card for a saved probe we don't have access to yet
+let savedIds = store.get('probes', []); // in display order; details are under 'probe:<id>'
 
-function addProbe(device) {
+function forget(id) {
+  savedIds = savedIds.filter(x => x !== id);
+  store.set('probes', savedIds); store.del('probe:' + id);
+}
+function newName() {
+  const used = savedIds.map(id => store.get('probe:' + id, {}).name);
+  let n = 1;
+  while (used.includes('Probe ' + n)) n++;
+  return 'Probe ' + n;
+}
+
+function addPlaceholder(id) {
+  const el = $('saved').content.firstElementChild.cloneNode(true);
+  const name = store.get('probe:' + id, {}).name || 'Probe';
+  el.querySelector('.label').textContent = name;
+  el.querySelector('.again').onclick = () => choose(false, id);
+  el.querySelector('.forget').onclick = () => {
+    if (!confirm('Remove ' + name + '?')) return;
+    placeholders.delete(id); el.remove(); forget(id); showHelp();
+  };
+  placeholders.set(id, el);
+  $('probes').append(el);
+}
+
+// Show saved probes, then reconnect to those the browser still lets us use without asking.
+async function restore() {
+  savedIds.forEach(addPlaceholder);
+  showHelp();
+  if (!savedIds.length || !navigator.bluetooth?.getDevices) return;
+  try {
+    for (const device of await timeout(navigator.bluetooth.getDevices(), 10000))
+      if (placeholders.has(device.id)) addProbe(device);
+    keepAwake();
+  } catch (e) { console.warn('Could not list saved probes', e); }
+}
+
+// replaces: id of the saved probe this device was chosen for. The browser may have given it a new id.
+function addProbe(device, replaces) {
   if (probes.has(device.id)) return say('That probe is already added.');
+  let slot = placeholders.get(device.id);
+  if (!slot && placeholders.has(replaces)) {
+    slot = placeholders.get(replaces);
+    placeholders.delete(replaces);
+    store.set('probe:' + device.id, store.get('probe:' + replaces, {}));
+    store.del('probe:' + replaces);
+    savedIds = savedIds.map(id => id === replaces ? device.id : id);
+  }
+  placeholders.delete(device.id);
   const el = $('card').content.firstElementChild.cloneNode(true);
   const saved = store.get('probe:' + device.id, {});
-  const p = { device, el, name: saved.name || 'Probe ' + (probes.size + 1), target: saved.target ?? null,
+  const p = { device, el, name: saved.name || newName(), target: saved.target ?? null,
     tip: null, ambient: null, battery: null, last: 0, connected: false, removed: false, alarm: false, fired: false };
   p.q = s => el.querySelector(s);
   const save = () => store.set('probe:' + device.id, { name: p.name, target: p.target });
@@ -119,14 +176,15 @@ function addProbe(device) {
   p.q('.silence').onclick = () => { p.alarm = false; render(p); };
   p.q('.remove').onclick = () => {
     if (!confirm('Remove ' + p.name + '?')) return;
-    p.removed = true; probes.delete(device.id); el.remove();
+    p.removed = true; probes.delete(device.id); el.remove(); forget(device.id);
     try { device.gatt.disconnect(); } catch {}
-    $('help').hidden = probes.size > 0; showBluetooth();
+    showHelp(); showBluetooth();
   };
   probes.set(device.id, p);
-  $('probes').append(el);
-  $('help').hidden = true;
-  showTarget(p); render(p); run(p); save();
+  if (slot) slot.replaceWith(el); else $('probes').append(el);
+  if (!savedIds.includes(device.id)) savedIds.push(device.id);
+  store.set('probes', savedIds); save();
+  showHelp(); showTarget(p); render(p); run(p);
 }
 
 function onTemps(p, view) {
@@ -202,6 +260,7 @@ async function findService(gatt) {
 }
 
 // ---- Display ----
+function showHelp() { $('help').hidden = probes.size + placeholders.size > 0; }
 function showBluetooth() {
   const all = [...probes.values()], live = all.filter(p => p.connected).length, busy = all.some(p => p.busy);
   $('bt').hidden = !all.length;
@@ -253,21 +312,23 @@ document.addEventListener('click', () => { // iOS allows sound only after a tap
   keepAwake();
 });
 document.addEventListener('visibilitychange', keepAwake);
-setInterval(() => { let alarm = false; for (const p of probes.values()) { render(p); alarm ||= p.alarm; } if (alarm) beep(); }, 2000);
+setInterval(() => { let alarm = false; for (const p of probes.values()) { render(p); alarm ||= p.alarm; } if (alarm) beep(); showSound(); }, 2000);
+function showSound() { $('sound').hidden = audio?.state === 'running' || ![...probes.values()].some(p => p.target != null); }
 
 // ---- Choosing probes ----
-async function choose(all) {
+async function choose(all, replaces) {
   say('');
   try {
     addProbe(await navigator.bluetooth.requestDevice(all
       ? { acceptAllDevices: true, optionalServices: SERVICES }
-      : { filters: [{ namePrefix: 'MEATER' }, ...SERVICES.map(s => ({ services: [s] }))], optionalServices: SERVICES }));
+      : { filters: [{ namePrefix: 'MEATER' }, ...SERVICES.map(s => ({ services: [s] }))], optionalServices: SERVICES }), replaces);
     keepAwake();
   } catch (e) { if (e.name !== 'NotFoundError' && e.name !== 'AbortError') say('Could not add a probe: ' + (e.message || e)); }
 }
 $('add').onclick = () => choose(false);
 $('all').onclick = () => choose(true);
 showUnit();
+restore();
 if (!navigator.bluetooth) {
   $('add').disabled = $('all').disabled = true;
   say(window.isSecureContext ? 'This browser has no Web Bluetooth. On an iPhone, open this page in the Bluefy app.' : 'Bluetooth needs a secure page. Open this over https://.');
