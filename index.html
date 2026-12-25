@@ -35,6 +35,7 @@ button { font:inherit; font-weight:600; color:var(--ink); background:var(--card)
 .silence { width:100%; margin-top:10px; background:var(--hot); color:var(--bg); }
 #help { color:var(--dim); }
 #all { margin-top:16px; }
+#version { color:var(--dim); font-size:14px; }
 </style>
 </head>
 <body>
@@ -48,6 +49,8 @@ button { font:inherit; font-weight:600; color:var(--ink); background:var(--card)
     <p>Turn the Block off and force-quit the MEATER app first, because a probe accepts only one connection. Taking out one probe at a time makes it easy to tell which is which.</p>
   </div>
   <button id="all">Probe not listed? Show all devices</button>
+  <!-- Increase the number and update the date in every commit that changes this page. -->
+  <p id="version">Version 4 (25 Dec 2026)</p>
 </main>
 <template id="saved">
   <section class="card">
